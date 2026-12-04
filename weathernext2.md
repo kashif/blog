@@ -21,7 +21,7 @@ Cyclones show why the distribution matters. Plausible storm tracks that start cl
 
 ## From a weather map to an ensemble
 
-WeatherNext 2 is based on a Functional Generative Network, or FGN. Start with two maps of the atmosphere, six hours apart. The model encodes the grid fields and passes information to a triangular mesh around the Earth. Local attention updates the mesh, and a second graph network sends those updates back to the latitude–longitude grid. A prediction head produces the next weather fields. For several variables, it predicts a change from the last input frame, which the feature extractor converts back to physical values. [FGN paper](https://arxiv.org/abs/2506.10772)
+WeatherNext 2 is based on a Functional Generative Network, or FGN. Start with two maps of the atmosphere, six hours apart. The model encodes the grid fields and passes information to a triangular mesh around the Earth. Local attention updates the mesh, and a second graph network sends those updates back to the latitude–longitude grid. A prediction head produces the next weather fields. For several variables, it predicts a change from the last input frame, which the feature extractor converts back to physical values. [Transformers model docs](https://huggingface.co/docs/transformers/main/en/model_doc/weathernext2)
 
 ![WeatherNext 2 maps two input frames onto a mesh, updates the mesh with local attention, and maps the results back to a forecast grid. A random vector conditions each ensemble member.](assets/weathernext2/architecture.drawio.png)
 
@@ -29,7 +29,7 @@ WeatherNext 2 is based on a Functional Generative Network, or FGN. Start with tw
 
 *The squares are latitude–longitude grid points and the circles are mesh nodes. Each panel highlights the information flowing into one point. The same operations run across the globe.*
 
-Each member starts from the same weather fields. What changes is a 32-dimensional random vector that conditions the network. The model learns how those perturbations should affect the forecast. To forecast farther ahead, feed each member’s prediction back into the model, along with its preceding frame, and sample fresh noise for the next six-hour step. That gives you a collection of trajectories to summarize as a mean, a spread, or the fraction of members above a threshold. [FGN paper](https://arxiv.org/abs/2506.10772)
+Each member starts from the same weather fields. What changes is a 32-dimensional random vector that conditions the network. The model learns how those perturbations should affect the forecast. To forecast farther ahead, feed each member’s prediction back into the model, along with its preceding frame, and sample fresh noise for the next six-hour step. That gives you a collection of trajectories to summarize as a mean, a spread, or the fraction of members above a threshold.
 
 Google reports that WeatherNext 2 improved on its predecessor, WeatherNext Gen, on 99.9% of the variable and lead-time combinations it evaluated out to 15 days. In a separate comparison, the operational WeatherNext 2 ensemble mean placed **second out of ten** on Brightband’s Operational WeatherBench for global 850 hPa temperature. It scored 1.27 K RMSE across forecast days 1–7 in the 28-cycle snapshot ending November 13, 2026. Other variables, lead times, and dates have their own rankings. [Google’s benchmark results](https://developers.google.com/weathernext/guides/research) · [Operational WeatherBench](https://owb.brightband.com/)
 
@@ -151,6 +151,54 @@ fig.savefig("temperature-ensemble.png", dpi=150)
 
 The single member and the mean look similar at global scale. The spread map brings out areas such as western North America where individual members disagree more.
 
+### Map wind exceedance across 32 members
+
+What fraction of forecasts reaches gale-force winds at a given location? Start with both 10 m wind components, calculate wind speed at each forecast time, and take the maximum for each member. Then count the members that reach the threshold at each grid point and divide by 32.
+
+For these maps we used the archived Hurricane Milton case and the 1° WeatherNext Cyclones Mini checkpoint, published as `weathernext2-mini`. We stored each member’s peak winds in Earth2Studio’s `XarrayBackend` and used its `mean(["ensemble"])` statistic to average the threshold flags. With 32 members, one member contributes 3.125 percentage points.
+
+```python
+peak_winds = []
+for offset in range(0, 32, 4):
+    rollout = model.generate(
+        state=state,
+        feature_extractor=processor,
+        seconds_since_epoch=valid_time,
+        num_steps=4,
+        num_members=4,
+        generator=torch.Generator().manual_seed(7 + offset),
+    )
+    wind = torch.stack([
+        torch.hypot(step["10m_u_component_of_wind"], step["10m_v_component_of_wind"]).cpu()
+        for step in rollout.forecasts
+    ])
+    peak_winds.append(wind.amax(dim=0))
+    del rollout
+
+coords = {"ensemble": np.arange(32), "lat": ds.lat.values, "lon": ds.lon.values}
+peak = xr.DataArray(
+    torch.cat(peak_winds).numpy() / 0.514444,
+    dims=list(coords),
+    coords=coords,
+    name="peak_wind",
+    attrs={"units": "kt"},
+)
+io = XarrayBackend()
+io.add_array(peak)
+io.write(peak)
+average = ensemble_mean(["ensemble"])
+probability = {
+    threshold: average((io.root["peak_wind"] >= threshold).astype(np.float32))
+    for threshold in (34, 50, 64)
+}
+```
+
+![Three Gulf of Mexico maps show the fraction of 32 WeatherNext 2 Mini members that reach 34, 50, and 64 knots at a grid point in the first 24 forecast hours.](assets/weathernext2/milton-wind-exceedance.png)
+
+*Initialized on 7 October 2024 at 00:00 UTC. Each panel uses the peak gridded 10 m wind across the +6, +12, +18, and +24 hour snapshots for each member.*
+
+At the grid point with the strongest agreement, 24 of 32 members reached 34 kt. The highest count for 50 kt was one member, and every grid point stayed below 64 kt. These are winds on the 1° forecast grid. The model also predicts storm-centered intensity and wind radii as separate fields.
+
 ### Fine-tune with PEFT and LoRA
 
 The training example uses the same file Earth2Studio downloaded for inference. Its 18:00 and 00:00 UTC frames form the input state. The 06:00 UTC frame supplies the target fields, including the cyclone diagnostics. Transformers prepares the input and target tensors, draws two ensemble members, and computes the loss. This gives us one reproducible training pair from the archived HRES sample.
@@ -198,7 +246,7 @@ adapter.save_pretrained("weathernext2-mini-lora")
 
 ### Forecast tropical cyclones
 
-The dedicated WeatherNext Cyclones checkpoints produce a global weather forecast and 17 gridded cyclone diagnostics at 0.25°. These fields describe where a storm could be, its maximum sustained wind and central pressure, and how far winds extend into each quadrant at 34, 50, and 64 knots. Sampling several members gives you a range of possible storm structures. To turn the evolving gridded fields into storm tracks, pass them to the tracker from the original WeatherNext project. [Cyclone forecasting study](https://deepmind.google/blog/weathernext-ai-model-achieves-breakthrough-in-forecasting-cyclones/) · [Tracking notebook](https://github.com/google-deepmind/weathernext/blob/main/docs/cyclones/demo_gridding_and_tracking.ipynb)
+The dedicated WeatherNext Cyclones checkpoints produce a global weather forecast and 17 gridded cyclone diagnostics at 0.25°. These fields describe where a storm could be, its maximum sustained wind and central pressure, and how far winds extend into each quadrant at 34, 50, and 64 knots. Sampling several members gives you a range of possible storm structures. To turn the evolving gridded fields into storm tracks, pass them to the tracker from the original WeatherNext project. [Cyclone overview](https://deepmind.google/blog/weathernext-ai-model-achieves-breakthrough-in-forecasting-cyclones/) · [Tracking notebook](https://github.com/google-deepmind/weathernext/blob/main/docs/cyclones/demo_gridding_and_tracking.ipynb)
 
 `weathernext-community/weathernext-cyclones` is the first of four independently trained runs. The other three have their own repos, named `weathernext-cyclones-model2` through `weathernext-cyclones-model4`. The default revision is from the release trained through 2024, used during the 2025 Atlantic hurricane season. The `<2023` and `<2024` revisions have earlier training cutoffs for historical evaluation. [Original checkpoint documentation](https://github.com/google-deepmind/weathernext#provided-pretrained-models) · [Community Cyclones checkpoint](https://huggingface.co/weathernext-community/weathernext-cyclones)
 
