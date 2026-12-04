@@ -6105,3 +6105,10 @@
     - multimodal
     - local-ai
     - moe
+
+- local: weathernext2
+  date: December 4, 2026
+  tags:
+    - research
+    - guide
+    - open-source-collab
