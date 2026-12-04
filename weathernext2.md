@@ -56,26 +56,33 @@ processor = WeatherNext2FeatureExtractor.from_pretrained(repo)
 model = WeatherNext2ForWeatherForecasting.from_pretrained(repo, use_kernels=False).to(device)
 
 package = Package("gs://dm_graphcast/weathernext2", fs_options={"token": "anon"})
-sample = package.resolve(
-    "dataset/source-hres_forecast_init-2024-10-07 00:00:00_res-1.0_levels-13_steps-01.nc"
-)
 
-ds = (
-    xr.load_dataset(sample, engine="h5netcdf")
-    .sortby("lat")
-    .sel(level=processor.pressure_levels)
-    .transpose("batch", "time", "level", "lat", "lon")
-)
-history = ds.isel(time=slice(0, processor.num_input_timesteps))
-next_frame = ds.isel(time=processor.num_input_timesteps)
-state = {
-    name: history[name].values.astype(np.float32)
-    for name in processor.input_variables
-    if name not in processor.forcing_variables
-}
-timestamps = history.datetime.values.astype("datetime64[s]").astype(np.int64)
-state.update(processor.compute_forcings(timestamps))
-valid_time = next_frame.datetime.values.astype("datetime64[s]").astype(np.int64)
+
+def load_case(processor, resolution):
+    sample = package.resolve(
+        "dataset/source-hres_forecast_init-2024-10-07 00:00:00_"
+        f"res-{resolution}_levels-13_steps-01.nc"
+    )
+    ds = (
+        xr.load_dataset(sample, engine="h5netcdf")
+        .sortby("lat")
+        .sel(level=processor.pressure_levels)
+        .transpose("batch", "time", "level", "lat", "lon")
+    )
+    history = ds.isel(time=slice(0, processor.num_input_timesteps))
+    next_frame = ds.isel(time=processor.num_input_timesteps)
+    state = {
+        name: history[name].values.astype(np.float32)
+        for name in processor.input_variables
+        if name not in processor.forcing_variables
+    }
+    timestamps = history.datetime.values.astype("datetime64[s]").astype(np.int64)
+    state.update(processor.compute_forcings(timestamps))
+    valid_time = next_frame.datetime.values.astype("datetime64[s]").astype(np.int64)
+    return ds, state, next_frame, valid_time
+
+
+ds, state, next_frame, valid_time = load_case(processor, resolution="1.0")
 ```
 
 ### One forecast and an ensemble
@@ -143,7 +150,9 @@ The single member and the mean look similar at global scale. The spread map brin
 
 ### Fine-tune with PEFT and LoRA
 
-For a small first experiment, use PEFT to add rank-8 LoRA adapters to the two linear layers in the forecast head. Only the adapters train, and you can save them separately from the original checkpoint. The example uses the sample’s next frame as a target. For a real fine-tuning run, build pairs from your own data, keep the variables and grid consistent with the checkpoint, and evaluate on dates held out from training. [PEFT LoRA docs](https://huggingface.co/docs/peft/main/en/package_reference/lora)
+The training example uses the same file Earth2Studio downloaded for inference. Its 18:00 and 00:00 UTC frames form the input state. The 06:00 UTC frame supplies the target fields, including the cyclone diagnostics. Transformers prepares the input and target tensors, draws two ensemble members, and computes the loss. This gives us one reproducible training pair from the archived HRES sample.
+
+PEFT adds rank-8 LoRA adapters to the two linear layers in the forecast head. Only the adapters train, and you can save them separately from the original checkpoint. For a real fine-tuning run, build these pairs across many dates, keep the variables and grid consistent with the checkpoint, and evaluate on dates held out from training. [PEFT LoRA docs](https://huggingface.co/docs/peft/main/en/package_reference/lora)
 
 The model uses the continuous ranked probability score (CRPS). In this implementation, it rewards members for being close to the target while accounting for the distances between members. The unbiased ensemble estimator needs at least two draws per initial condition. The feature extractor prepares the targets in the same representation as the model output. [Transformers fine-tuning docs](https://huggingface.co/docs/transformers/main/en/model_doc/weathernext2#fine-tuning)
 
@@ -184,8 +193,35 @@ adapter.save_pretrained("weathernext2-mini-lora")
 
 *The LoRA update trains 13,096 parameters. The weighted CRPS fell from 1.1113 to 1.1107 on the same batch, using the same noise draws. Forecast skill needs a held-out evaluation with multiple dates and lead times.*
 
+### Forecast tropical cyclones
+
+The dedicated WeatherNext Cyclones checkpoints produce a global weather forecast and 17 gridded cyclone diagnostics at 0.25°. These fields describe where a storm could be, its maximum sustained wind and central pressure, and how far winds extend into each quadrant at 34, 50, and 64 knots. Sampling several members gives you a range of possible storm structures. To turn the evolving gridded fields into storm tracks, pass them to the tracker from the original WeatherNext project. [Cyclone forecasting study](https://deepmind.google/blog/weathernext-ai-model-achieves-breakthrough-in-forecasting-cyclones/) · [Tracking notebook](https://github.com/google-deepmind/weathernext/blob/main/docs/cyclones/demo_gridding_and_tracking.ipynb)
+
+`weathernext-community/weathernext-cyclones` is the first of four independently trained runs. The other three have their own repos, named `weathernext-cyclones-model2` through `weathernext-cyclones-model4`. The default revision is from the release trained through 2024, used during the 2025 Atlantic hurricane season. The `<2023` and `<2024` revisions have earlier training cutoffs for historical evaluation. [Original checkpoint documentation](https://github.com/google-deepmind/weathernext#provided-pretrained-models) · [Community Cyclones checkpoint](https://huggingface.co/weathernext-community/weathernext-cyclones)
+
+Use the same `load_case` helper to get the 0.25° inputs. Install the `kernels` package for this example, which uses the Hub kernels to limit working memory on a supported GPU. [Transformers kernel docs](https://huggingface.co/docs/transformers/main/en/model_doc/weathernext2#faster-inference-with-a-fused-kernel)
+
+```python
+cyclone_repo = "weathernext-community/weathernext-cyclones"
+cyclone_processor = WeatherNext2FeatureExtractor.from_pretrained(cyclone_repo)
+cyclone_model = WeatherNext2ForWeatherForecasting.from_pretrained(
+    cyclone_repo, device_map="auto", use_kernels=True,
+)
+_, cyclone_state, _, cyclone_time = load_case(cyclone_processor, resolution="0.25")
+
+inputs = cyclone_processor(
+    cyclone_state,
+    seconds_since_epoch=cyclone_time,
+    generator=torch.Generator().manual_seed(7),
+).to(device=cyclone_model.device, dtype=cyclone_model.dtype)
+with torch.no_grad():
+    outputs = cyclone_model(**inputs)
+diagnostics = cyclone_processor.postprocess_forecasts(outputs.prediction, cyclone_state)
+print(diagnostics["cyclone_exists_gaussian_unit_mode"].shape)  # [1, 721, 1440]
+```
+
 ## What’s next
 
-Try a multi-step forecast by changing `num_steps`, then look at how the ensemble spread changes with lead time. Full-resolution checkpoints open up finer-scale experiments, and the cyclone checkpoints expose fields for storm presence, intensity, and wind radii. For comparisons across models or initial conditions, use consistent data, lead times, and scoring. WeatherBench 2 is a starting point for that evaluation. [WeatherBench 2](https://sites.research.google/gr/weatherbench/)
+Try a multi-step forecast by changing `num_steps`, then look at how the ensemble spread changes with lead time. For comparisons across models or initial conditions, use consistent data, lead times, and scoring. WeatherBench 2 is a starting point for that evaluation. [WeatherBench 2](https://sites.research.google/gr/weatherbench/)
 
 The community checkpoints give researchers a way to run the same model locally, inspect individual members, and share reproducible comparisons or fine-tuned variants. [WeatherNext2 collection](https://huggingface.co/collections/weathernext-community/weathernext2-6b116717b61e0de8575b5508) · [Transformers documentation](https://huggingface.co/docs/transformers/main/en/model_doc/weathernext2)
