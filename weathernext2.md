@@ -40,7 +40,7 @@ The public collection includes full-resolution **0.25°** WeatherNext 2 and Weat
 Earth2Studio fetches and caches the public 1° HRES sample for 7 October 2024 from Google Cloud Storage. Google’s official notebook and Earth2Studio’s WeatherNext Cyclones Mini wrapper use this same case. The first two frames initialize the forecast and the third is valid six hours later. The fixed date lets you reproduce the maps below. The full WeatherNext 2 checkpoint expects additional 100 m wind inputs. [Original demo notebook](https://github.com/google-deepmind/weathernext/blob/main/docs/weathernext2/wn2_demo.ipynb) · [Earth2Studio Mini wrapper](https://github.com/NVIDIA/earth2studio/blob/main/earth2studio/models/px/weathernext2_cyclones.py)
 
 ```bash
-pip install "transformers>=5.26.0" earth2studio peft cartopy matplotlib
+pip install "transformers>=5.26.0" "earth2studio>=1.0.0" peft cartopy matplotlib
 ```
 
 ```python
@@ -114,17 +114,20 @@ Store the ensemble in Earth2Studio’s `XarrayBackend` so each array carries its
 import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
 from earth2studio.io import XarrayBackend
+from earth2studio.statistics import mean as ensemble_mean
 
 io = XarrayBackend()
 coords = {"ensemble": np.arange(len(members)), "lat": ds.lat.values, "lon": ds.lon.values}
-io.add_array(coords, "t2m", data=members, attrs={"units": "°C"})
+field = xr.DataArray(members.numpy(), dims=list(coords), coords=coords, name="t2m", attrs={"units": "°C"})
+io.add_array(field)
+io.write(field)
 temperature = io.root["t2m"]
 
 fig, axes = plt.subplots(
     1, 3, figsize=(12, 3.5), layout="constrained",
     subplot_kw={"projection": ccrs.Robinson()},
 )
-mean = temperature.mean("ensemble")
+mean = ensemble_mean(["ensemble"])(temperature)
 spread = temperature.std("ensemble")
 for ax, field, title in zip(axes, (single, mean, spread), ("One member", "Ensemble mean", "Ensemble spread")):
     is_spread = title == "Ensemble spread"
